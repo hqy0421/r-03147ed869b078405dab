@@ -9,6 +9,7 @@ ServiceFederator projects an exported HTTP service from one cluster into other c
 - A consumer accepts continuous per-source sequences. Receipt does not acknowledge delivery; the acknowledgement advances only after remote state, the multi-source decision, endpoint ownership, the import and its receipt commit together.
 - Compatible sources can share one projected endpoint. A withdrawal removes only that source's reference and deletes the endpoint after its final reference disappears.
 - Health leases include the source, service UID, export epoch, endpoint UID, instance generation and port name. An address reused by a new process cannot inherit an old result.
+- A consumer's projection scope is a durable per-namespace subscription. Scope changes filter only the read model: the delivery stream stays contiguous, backfill reads the durable remote view and narrowing never re-enrols held backlog.
 - The version 1 fixed-import database remains executable input. Opening it with the current server migrates source ownership and emits one migration receipt per original source.
 
 ## Run the topology
@@ -30,6 +31,9 @@ GET  /v1/imports
 GET  /v1/imports/{namespace}/{name}
 GET  /v1/receipts
 GET  /v1/audit
+GET  /v1/subscription
+PUT  /v1/subscription
+POST /v1/converge
 ```
 
 Stop the topology with `docker compose down`. Add `-v` only when the SQLite volumes should also be discarded.
@@ -74,6 +78,24 @@ The consumer records a `withdrawn` receipt after recalculating remaining sources
 
 Other deterministic controls are `partition-outbound`, `reject-receive`, `hold-reconcile` and `probe-timeout`. Set them with `PUT /v1/faults`. These controls change only this process and are intended for local failure validation.
 
+### Adjust the namespace subscription
+
+Every consumer starts in `all` mode, the historical behaviour of projecting every source namespace. Switching to an explicit scope changes only that consumer's read model:
+
+```bash
+curl -fsS -X PUT -H 'Content-Type: application/json' \
+  --data '{"mode":"explicit","namespaces":["team-a"]}' \
+  http://127.0.0.1:18090/v1/subscription
+```
+
+- Inbox records outside the scope still update the durable `remote_exports` view, receive a `filtered` receipt and advance the contiguous acknowledgement, so the peer's sequence numbers never develop a gap.
+- Widening the scope backfills active (non-withdrawn) services in the newly visible namespaces from that durable view. Keys already projected are skipped, so the original scope is never re-imported and no inbox message is replayed.
+- Narrowing removes the exiting imports, their endpoint source references and matching probe targets. Held backlog rows remain durable; when they are applied they filter instead of re-enrolling the namespace.
+- The scope survives restarts. The process runs an idempotent convergence at start-up, and `POST /v1/converge` re-applies the scope and drains any held inbox rows on demand.
+- Each consumer owns its own SQLite database, so two consumer clusters keep independent subscriptions, inboxes and acknowledgement watermarks. `{"mode":"all"}` restores the unrestricted scope; an explicit scope with an empty list projects nothing.
+
+`scripts/subscription-demo.sh` exercises narrowing, widening and restart convergence against the Compose topology.
+
 ## Version 1 stock data
 
 Generate the original two-source fixed-import database:
@@ -84,7 +106,7 @@ go run ./cmd/legacy-fixture -db var/legacy-v1.db -cluster consumer-legacy
 go run ./cmd/servicefederator -db var/legacy-v1.db -cluster consumer-legacy -listen :18095
 ```
 
-The server upgrades the file in place to schema version 3, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
+The server upgrades the file in place to the current schema (version 4), creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
 
 ## Verification
 
@@ -96,7 +118,7 @@ go vet ./...
 docker build -t servicefederator:local .
 ```
 
-The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership and duplicate receipts from one read transaction.
+The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity, per-namespace subscription widening/narrowing with backlog retention and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership, subscription scope and duplicate receipts from one read transaction.
 
 ## Directory map
 

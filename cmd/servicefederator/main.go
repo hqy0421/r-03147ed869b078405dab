@@ -31,6 +31,17 @@ func main() {
 	}
 	defer database.Close()
 	service := app.New(app.Config{Store: database, Logger: logger, ExchangeTimeout: 4 * time.Second, ProbeTimeout: 2 * time.Second, ProbeLease: 15 * time.Second})
+	// Re-apply the durable subscription scope and drain any inbox rows held by
+	// an earlier interrupted projection. The operations are idempotent, so a
+	// restart always resumes convergence without re-importing anything.
+	if report, err := service.Reconcile.Converge(context.Background(), 100); err != nil {
+		logger.Warn("startup convergence incomplete; /v1/converge can resume it", "error", err)
+	} else {
+		logger.Info("startup convergence complete",
+			"backfilled", len(report.Subscription.BackfilledKeys),
+			"removed", len(report.Subscription.RemovedKeys),
+			"applied", report.Reconcile.Applied)
+	}
 	server := &http.Server{Addr: address, Handler: service.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() {
 		logger.Info("servicefederator listening", "address", address, "cluster_id", clusterID, "database", databasePath)

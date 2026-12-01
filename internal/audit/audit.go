@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -46,7 +47,7 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
 		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts, checkSubscriptionScope,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -254,4 +255,69 @@ func checkReceipts(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 		findings = append(findings, Finding{Code: "DUPLICATE_RECEIPT", Severity: SeverityWarning, Object: fmt.Sprintf("%s/%d", source, sequence), Detail: fmt.Sprintf("sequence has %d receipts", count)})
 	}
 	return findings, rows.Err()
+}
+
+// checkSubscriptionScope cross-checks the durable namespace scope against the
+// projected read model. In explicit mode no import may live outside the scope
+// and every in-scope active remote export must have converged into an import.
+// Absence of scope metadata means mode "all", which imposes no restriction.
+func checkSubscriptionScope(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	var mode string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='subscription_mode'`).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && mode != "explicit") {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("audit subscription mode: %w", err)
+	}
+	scopeRows, err := tx.QueryContext(ctx, `SELECT namespace FROM namespace_subscriptions`)
+	if err != nil {
+		return nil, fmt.Errorf("audit subscription scope: %w", err)
+	}
+	defer scopeRows.Close()
+	scope := make(map[string]struct{})
+	for scopeRows.Next() {
+		var namespace string
+		if err := scopeRows.Scan(&namespace); err != nil {
+			return nil, err
+		}
+		scope[namespace] = struct{}{}
+	}
+	if err := scopeRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate subscription scope: %w", err)
+	}
+	var findings []Finding
+	outsideRows, err := tx.QueryContext(ctx, `SELECT DISTINCT namespace,name FROM imports ORDER BY namespace,name`)
+	if err != nil {
+		return nil, fmt.Errorf("audit scoped imports: %w", err)
+	}
+	defer outsideRows.Close()
+	for outsideRows.Next() {
+		var namespace, name string
+		if err := outsideRows.Scan(&namespace, &name); err != nil {
+			return nil, err
+		}
+		if _, ok := scope[namespace]; !ok {
+			findings = append(findings, Finding{Code: "IMPORT_OUTSIDE_SCOPE", Severity: SeverityError, Object: namespace + "/" + name, Detail: "projected import is not inside the subscribed namespaces"})
+		}
+	}
+	if err := outsideRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate scoped imports: %w", err)
+	}
+	missingRows, err := tx.QueryContext(ctx, `SELECT DISTINCT r.namespace,r.name FROM remote_exports r
+		WHERE r.withdrawn=0 AND r.namespace IN (SELECT namespace FROM namespace_subscriptions)
+		AND NOT EXISTS (SELECT 1 FROM imports i WHERE i.namespace=r.namespace AND i.name=r.name)
+		ORDER BY r.namespace,r.name`)
+	if err != nil {
+		return nil, fmt.Errorf("audit pending backfill: %w", err)
+	}
+	defer missingRows.Close()
+	for missingRows.Next() {
+		var namespace, name string
+		if err := missingRows.Scan(&namespace, &name); err != nil {
+			return nil, err
+		}
+		findings = append(findings, Finding{Code: "SCOPED_REMOTE_NOT_PROJECTED", Severity: SeverityError, Object: namespace + "/" + name, Detail: "subscribed namespace has an active remote export without a projection"})
+	}
+	return findings, missingRows.Err()
 }

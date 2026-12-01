@@ -228,3 +228,28 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	}
 	return nil
 }
+
+// migrateV3ToV4 adds the durable per-namespace subscription scope. Existing
+// databases keep the historical behaviour of importing every namespace, so no
+// scope metadata is written and the empty subscription table reads as "all".
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS namespace_subscriptions (
+		namespace TEXT PRIMARY KEY,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("upgrade v3 schema: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
+	}
+	return nil
+}

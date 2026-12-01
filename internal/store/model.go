@@ -25,6 +25,23 @@ var (
 	ErrClosed          = errors.New("store closed")
 )
 
+const (
+	// SubscriptionModeAll keeps the original behaviour: every source namespace
+	// is projected. It is represented by the absence of explicit scope rows.
+	SubscriptionModeAll = "all"
+	// SubscriptionModeExplicit projects only the listed namespaces.
+	SubscriptionModeExplicit = "explicit"
+)
+
+// Receipt kinds emitted outside of the delivery sequence. They use sequence 0
+// so the per-source duplicate-receipt audit, which only inspects sequence>0,
+// never confuses them with delivery receipts.
+const (
+	ReceiptKindFiltered     = "filtered"
+	ReceiptKindSubscribed   = "subscribed"
+	ReceiptKindUnsubscribed = "unsubscribed"
+)
+
 type Cluster struct {
 	ID        string    `json:"id"`
 	BaseURL   string    `json:"base_url"`
@@ -362,7 +379,33 @@ type StateSummary struct {
 	PendingInbox     int            `json:"pending_inbox"`
 	Imports          int            `json:"imports"`
 	HealthyEndpoints int            `json:"healthy_endpoints"`
+	SubscriptionMode string         `json:"subscription_mode"`
+	SubscribedSpaces int            `json:"subscribed_namespaces"`
 	GeneratedAt      time.Time      `json:"generated_at"`
+}
+
+// Subscription is the durable per-namespace projection scope of this consumer.
+// Mode "all" means every source namespace is projected and Namespaces is empty.
+type Subscription struct {
+	Mode       string    `json:"mode"`
+	Namespaces []string  `json:"namespaces"`
+	UpdatedAt  time.Time `json:"updated_at,omitempty"`
+}
+
+// SubscriptionChange reports the projection work performed when the scope moved
+// from one namespace set to another. Every operation behind the change is
+// idempotent, so re-running convergence with an unchanged scope reports no work.
+type SubscriptionChange struct {
+	Mode       string   `json:"mode"`
+	Namespaces []string `json:"namespaces"`
+	// Backfilled namespaces/keys became visible because the scope widened. They
+	// are projected from durable remote views; original-scope keys are untouched.
+	BackfilledNamespaces []string `json:"backfilled_namespaces"`
+	BackfilledKeys       []string `json:"backfilled_keys"`
+	// Removed namespaces/keys left the scope when it narrowed: their import,
+	// endpoint ownership and probes are deleted; durable inbox rows stay intact.
+	RemovedNamespaces []string `json:"removed_namespaces"`
+	RemovedKeys       []string `json:"removed_keys"`
 }
 
 func CanonicalPorts(ports []PortContract) []PortContract {

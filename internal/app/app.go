@@ -77,6 +77,9 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/exchange/receive", a.receive)
 	mux.HandleFunc("POST /v1/exchange/sync/{peer}", a.sync)
 	mux.HandleFunc("POST /v1/reconcile", a.runReconcile)
+	mux.HandleFunc("POST /v1/converge", a.runConverge)
+	mux.HandleFunc("GET /v1/subscription", a.getSubscription)
+	mux.HandleFunc("PUT /v1/subscription", a.putSubscription)
 	mux.HandleFunc("GET /v1/imports", a.listImports)
 	mux.HandleFunc("GET /v1/imports/{namespace}/{name}", a.getImport)
 	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/probe", a.probeImport)
@@ -260,6 +263,47 @@ func (a *App) runReconcile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) runConverge(w http.ResponseWriter, r *http.Request) {
+	if a.Faults.Enabled("projection-failure") {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "injected projection failure before transaction"})
+		return
+	}
+	value, err := a.Reconcile.Converge(r.Context(), intQuery(r, "limit", 100))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) getSubscription(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Store.GetSubscription(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) putSubscription(w http.ResponseWriter, r *http.Request) {
+	var request store.Subscription
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	change, err := a.Store.SetSubscription(r.Context(), request)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	// Backlog rows that were held outside a transaction still apply under the
+	// new scope; draining them here keeps the projection converged immediately.
+	if !a.Faults.Enabled("hold-reconcile") && !a.Faults.Enabled("projection-failure") {
+		if _, reconcileErr := a.Reconcile.Run(r.Context(), 100); reconcileErr != nil {
+			writeError(w, reconcileErr)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, change)
 }
 func (a *App) listImports(w http.ResponseWriter, r *http.Request) {
 	value, err := a.Projection.List(r.Context())

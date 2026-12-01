@@ -262,7 +262,12 @@ func (s *Store) Summary(ctx context.Context) (StateSummary, error) {
 	if err != nil {
 		return StateSummary{}, err
 	}
-	summary := StateSummary{ClusterID: s.clusterID, SchemaVersion: version, PendingOutbox: make(map[string]int), GeneratedAt: time.Now().UTC()}
+	subscription, err := s.GetSubscription(ctx)
+	if err != nil {
+		return StateSummary{}, err
+	}
+	summary := StateSummary{ClusterID: s.clusterID, SchemaVersion: version, PendingOutbox: make(map[string]int),
+		SubscriptionMode: subscription.Mode, SubscribedSpaces: len(subscription.Namespaces), GeneratedAt: time.Now().UTC()}
 	queries := []struct {
 		query  string
 		target *int

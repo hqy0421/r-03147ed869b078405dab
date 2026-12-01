@@ -36,6 +36,16 @@ func (s *Store) ApplyInbox(ctx context.Context, sourceCluster string, sequence i
 		if err := unmarshalJSON(recordJSON, &record); err != nil {
 			return Decision{}, nil, err
 		}
+		// Filtered rows advance the stream without a projection, so replaying
+		// them after a restart must not invent a decision.
+		var filteredCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM receipts WHERE source_cluster=? AND sequence=? AND kind=?`,
+			sourceCluster, sequence, ReceiptKindFiltered).Scan(&filteredCount); err != nil {
+			return Decision{}, nil, fmt.Errorf("check filtered receipt: %w", err)
+		}
+		if filteredCount > 0 {
+			return Decision{}, nil, nil
+		}
 		decision, err := decisionTx(ctx, tx, record.Key())
 		return decision, nil, err
 	}
@@ -72,6 +82,35 @@ func (s *Store) ApplyInbox(ctx context.Context, sourceCluster string, sequence i
 		record.Namespace, record.Name, record.Epoch, record.Generation, boolInt(record.Withdrawn), recordJSON, record.Digest,
 		sequence, dbTime(now)); err != nil {
 		return Decision{}, nil, fmt.Errorf("write remote export: %w", err)
+	}
+	// The subscription scope filters only the read model. The remote view is
+	// already durable above and the contiguous acknowledgement still advances,
+	// so an out-of-scope record never opens a sequence gap and a later widening
+	// can backfill the current state without replaying any inbox message.
+	inScope, err := scopeIncludesTx(ctx, tx, record.Namespace)
+	if err != nil {
+		return Decision{}, nil, err
+	}
+	if !inScope {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO receipts(kind,source_cluster,service_uid,epoch,sequence,namespace,name,detail,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?)`, ReceiptKindFiltered, sourceCluster, record.ServiceUID, record.Epoch, sequence,
+			record.Namespace, record.Name, "namespace outside subscription scope; remote view retained without projection", dbTime(now)); err != nil {
+			return Decision{}, nil, fmt.Errorf("write filtered receipt: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE inbox SET status='applied',applied_at=?,error=? WHERE source_cluster=? AND sequence=?`,
+			dbTime(now), "filtered: namespace outside subscription scope", sourceCluster, sequence); err != nil {
+			return Decision{}, nil, fmt.Errorf("mark filtered inbox applied: %w", err)
+		}
+		if err := advanceInboundAck(ctx, tx, sourceCluster, now); err != nil {
+			return Decision{}, nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return Decision{}, nil, fmt.Errorf("commit filtered projection: %w", err)
+		}
+		receipt := &Receipt{Kind: ReceiptKindFiltered, SourceCluster: sourceCluster, ServiceUID: record.ServiceUID,
+			Epoch: record.Epoch, Sequence: sequence, ImportKey: record.Key(),
+			Detail: "namespace outside subscription scope; remote view retained without projection", CreatedAt: now}
+		return Decision{}, receipt, nil
 	}
 	decision, err := reconcileTx(ctx, tx, record.Key(), now)
 	if err != nil {
